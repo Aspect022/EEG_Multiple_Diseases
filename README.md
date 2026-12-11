@@ -1,3 +1,18 @@
+# QSpikeXAI-Net — multi-disorder EEG/ECG classification
+
+**Current pipeline:** `qspikexai/` (v2). Sleep apnea (ECG and EEG), schizophrenia, depression and
+Alzheimer's/FTD dementia. It compares a quantum-enhanced spiking dual-stream network with
+ablations and 7 baselines.
+
+```bash
+cp .env.example .env      # add WANDB_API_KEY
+bash run_everything.sh    # download -> preprocess -> test -> train all -> tables -> XAI (detached)
+```
+See **[STARTUP_GUIDE.md](STARTUP_GUIDE.md)** for details. Everything below this line documents the
+legacy Apnea-ECG pipeline (`unified_pipeline.py`).
+
+---
+
 # 🫀 Advanced ECG Classification: Local Pipeline
 
 Hey! This project lets you run the 3 cutting-edge Machine Learning paradigms (Spiking Neural Networks, Quantum-Classical Hybrid CNNs, and Swin Vision Transformers) on your RTX 5050 to classify ECG loops for Apnea events. All modules have been merged into a single easy-to-use research pipeline!

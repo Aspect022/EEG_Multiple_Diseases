@@ -1,0 +1,179 @@
+"""
+Task registry for QSpikeXAI-Net (v2).
+
+Every task is described by one immutable TaskSpec.  Data preparation, splitting,
+models and the trainer all read their shapes / label rules from here, so adding
+a dataset means adding one entry below plus a source loader in data/sources.py.
+
+Label rules
+-----------
+subject      every window inherits the recording/subject label (resting-state
+             disorder classification: schizophrenia, dementia, depression).
+center       window label = per-second label at the window centre (Apnea-ECG:
+             3-minute context window, label = annotated centre minute).
+min_overlap  window label = 1 if >= `min_overlap_sec` seconds of the window are
+             covered by a scored respiratory event (UCDDB EEG apnea detection).
+"""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+STANDARD_1020 = (
+    "Fp1", "Fp2", "F7", "F3", "Fz", "F4", "F8",
+    "T3", "C3", "Cz", "C4", "T4",
+    "T5", "P3", "Pz", "P4", "T6", "O1", "O2",
+)
+
+# 10-10 / alternative names that map onto the 19 classic 10-20 positions.
+CHANNEL_ALIASES = {
+    "T7": "T3", "T8": "T4", "P7": "T5", "P8": "T6",
+    "FP1": "Fp1", "FP2": "Fp2", "FZ": "Fz", "CZ": "Cz", "PZ": "Pz",
+}
+
+
+@dataclass(frozen=True)
+class TaskSpec:
+    name: str
+    disease: str
+    dataset: str
+    data_subdir: str
+    channels: tuple
+    fs: float                 # sampling rate after preprocessing (Hz)
+    window_sec: float         # model input length
+    stride_sec: float         # hop between consecutive windows
+    class_names: tuple
+    label_rule: str           # 'subject' | 'center' | 'min_overlap'
+    min_overlap_sec: float = 10.0
+    fmin: float = 0.5         # band-pass / CWT range
+    fmax: float = 45.0
+    n_freqs: int = 40
+    notes: str = ""
+    extra: dict = field(default_factory=dict, compare=False, hash=False)
+
+    @property
+    def n_channels(self) -> int:
+        return len(self.channels)
+
+    @property
+    def n_samples(self) -> int:
+        return int(round(self.window_sec * self.fs))
+
+    @property
+    def n_classes(self) -> int:
+        return len(self.class_names)
+
+    @property
+    def subject_level(self) -> bool:
+        """True when the clinical label belongs to the person, not the window."""
+        return self.label_rule == "subject"
+
+
+TASKS: dict[str, TaskSpec] = {
+    # ---------------------------------------------------------------- sleep
+    "sleep_apnea": TaskSpec(
+        name="sleep_apnea",
+        disease="Obstructive sleep apnea (per-minute detection)",
+        dataset="PhysioNet Apnea-ECG v1.0.0 (70 recordings, a/b/c/x, all labelled)",
+        data_subdir="apnea-ecg",
+        channels=("ECG",),
+        fs=100.0,
+        window_sec=180.0,      # previous + current + next minute
+        stride_sec=60.0,
+        class_names=("normal", "apnea"),
+        label_rule="center",
+        fmin=0.5, fmax=45.0,
+        notes="Single-lead ECG. Records from the same person are grouped "
+              "(age/sex/height/weight) so CV never leaks a person.",
+    ),
+    "sleep_apnea_eeg": TaskSpec(
+        name="sleep_apnea_eeg",
+        disease="Sleep apnea / hypopnea event detection from EEG+ECG",
+        dataset="PhysioNet St. Vincent's UCD Sleep Apnea Database (25 PSGs)",
+        data_subdir="ucddb",
+        channels=("C3", "C4", "ECG"),
+        fs=128.0,
+        window_sec=30.0,
+        stride_sec=15.0,
+        class_names=("normal", "apnea_hypopnea"),
+        label_rule="min_overlap",
+        min_overlap_sec=10.0,
+        fmin=0.5, fmax=45.0,
+        notes="C3-A2, C4-A1, ECG. Airflow/SpO2 deliberately excluded so the "
+              "model must detect events from brain + cardiac activity.",
+    ),
+    # ----------------------------------------------------------- psychiatry
+    "schizophrenia": TaskSpec(
+        name="schizophrenia",
+        disease="Schizophrenia",
+        dataset="RepOD 'EEG in schizophrenia' (Olejarczyk & Jernajczyk 2017; 14 SZ + 14 HC)",
+        data_subdir="eeg-schizophrenia",
+        channels=STANDARD_1020,
+        fs=128.0,
+        window_sec=10.0,
+        stride_sec=5.0,
+        class_names=("HC", "SZ"),
+        label_rule="subject",
+    ),
+    "depression": TaskSpec(
+        name="depression",
+        disease="Major depressive disorder",
+        dataset="Mumtaz et al. 'MDD Patients and Healthy Controls EEG Data (New)' figshare 4244171",
+        data_subdir="depression-mumtaz",
+        channels=STANDARD_1020,
+        fs=128.0,
+        window_sec=10.0,
+        stride_sec=5.0,
+        class_names=("HC", "MDD"),
+        label_rule="subject",
+        notes="Eyes-closed + eyes-open resting recordings, grouped per subject.",
+    ),
+    # ------------------------------------------------------ neurodegeneration
+    "dementia": TaskSpec(
+        name="dementia",
+        disease="Alzheimer's disease / frontotemporal dementia",
+        dataset="OpenNeuro ds004504 (Miltiadous et al. 2023; 36 AD, 23 FTD, 29 HC)",
+        data_subdir="ds004504",
+        channels=STANDARD_1020,
+        fs=128.0,
+        window_sec=10.0,
+        stride_sec=5.0,
+        class_names=("HC", "AD", "FTD"),
+        label_rule="subject",
+        notes="Open replacement for CAUEEG (MCI), which requires a signed data "
+              "agreement. Neurodegenerative arm of the multi-disorder study.",
+    ),
+}
+
+# Model names grouped for the experiment matrix.
+BASELINE_MODELS = ("eegnet", "shallow_convnet", "eeg_tcnet", "resnet1d",
+                   "vit1d", "eeg_conformer", "spectral_cnn")
+ABLATION_MODELS = ("snn_only", "quantum_only", "concat_fusion", "classical_twin")
+PROPOSED_MODELS = ("qspikexai",)
+ALL_MODELS = PROPOSED_MODELS + ABLATION_MODELS + BASELINE_MODELS
+
+
+def data_root() -> str:
+    return os.environ.get("QSX_DATA_ROOT", os.path.join(_repo_root(), "data"))
+
+
+def cache_root() -> str:
+    return os.environ.get("QSX_CACHE_ROOT", os.path.join(_repo_root(), "cache"))
+
+
+def output_root() -> str:
+    return os.environ.get("QSX_OUTPUT_ROOT", os.path.join(_repo_root(), "outputs", "qspikexai"))
+
+
+def results_root() -> str:
+    return os.environ.get("QSX_RESULTS_ROOT", os.path.join(_repo_root(), "results"))
+
+
+def _repo_root() -> str:
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def get_task(name: str) -> TaskSpec:
+    if name not in TASKS:
+        raise KeyError(f"Unknown task '{name}'. Known: {sorted(TASKS)}")
+    return TASKS[name]

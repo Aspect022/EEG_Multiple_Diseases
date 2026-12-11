@@ -1,183 +1,92 @@
-# QSpikeXAI-Net — Startup and Execution Guide
-> **Target Environment:** Ubuntu Linux · NVIDIA RTX 5050 GPU (or any CUDA-enabled GPU)  
-> **Skill Level:** Beginners to Advanced (Zero-knowledge friendly)
+# QSpikeXAI-Net v2 — Startup Guide (GPU cluster)
 
-This guide provides step-by-step instructions to clone, set up, and run the unified **QSpikeXAI-Net** EEG classification pipeline.
+**One command does everything.** It downloads data, preprocesses, tests, trains every model on
+every GPU, then writes the summary tables and the XAI report. It detaches from your terminal and
+survives logout.
 
----
-
-## 📋 1. Prerequisites (Target Environment)
-
-Before running the codebase, make sure your Ubuntu environment has the following installed:
-
-1. **NVIDIA Drivers & CUDA:**
-   Since you are running on an **RTX 5050 GPU** (Ada Lovelace architecture), you need NVIDIA drivers supporting **CUDA 11.8** or **CUDA 12.1+** (CUDA 12.1+ is highly recommended).
-   * Check your driver status by running:
-     ```bash
-     nvidia-smi
-     ```
-2. **System Dependencies:**
-   Install Python3, Python virtual environment package, and Git:
-   ```bash
-   sudo apt-get update
-   sudo apt-get install -y python3 python3-pip python3-venv git curl wget
-   ```
-
----
-
-## 🚀 2. Quick Start: Clone & Setup
-
-Your friend can set up the entire project (including folder creation, Python dependencies, automated dataset downloads, and validation tests) using these simple steps.
-
-### Step 2.1: Clone the Repository
 ```bash
-git clone <your-github-repo-url>
-cd EEG
+git clone https://github.com/Aspect022/EEG_Multiple_Diseases.git EEG && cd EEG
+cp .env.example .env && nano .env        # paste WANDB_API_KEY (never commit .env)
+bash run_everything.sh
+tail -f logs/run_everything.log
 ```
 
-### Step 2.2: Run the Setup Script
-Run the unified setup script. This script will automatically create a Python virtual environment (`venv`), install dependencies, prompt for W&B login, download public datasets, and run model shape tests:
-```bash
-bash setup_and_run.sh
+Re-running the same command after a crash or reboot resumes where it stopped. Finished runs are
+skipped, and interrupted runs resume from their last epoch.
+
+| Command | Purpose |
+|---|---|
+| `bash run_everything.sh --quick` | 15-minute smoke run of the full chain (3 epochs, 1 seed), written to `outputs/qspikexai_quick/` |
+| `bash run_everything.sh --tasks depression,dementia --models qspikexai,eegnet` | subset |
+| `bash run_everything.sh --seeds 5 --jobs-per-gpu 4` | more seeds / denser GPU packing |
+| `kill $(cat logs/run_everything.pid); pkill -f qspikexai.train` | stop |
+| `grep -c '"done"' outputs/qspikexai/status.json` | count finished runs |
+
+## Requirements
+Linux, Python ≥ 3.9 with `venv`, NVIDIA driver, and about 30 GB of free disk for raw data plus
+cache. No other setup is needed: CUDA PyTorch and all packages go into `.venv/`.
+
+## The tasks (all datasets are open and downloaded automatically)
+
+| task id | disorder | dataset | subjects | label unit |
+|---|---|---|---|---|
+| `sleep_apnea` | obstructive sleep apnea | PhysioNet Apnea-ECG (all 70 recordings incl. x-set labels) | 32 people | per minute (+ per-recording apnea index / severity) |
+| `sleep_apnea_eeg` | apnea/hypopnea from **EEG** + ECG | PhysioNet UCDDB (St Vincent's / UCD) | 25 | 30-s window |
+| `schizophrenia` | schizophrenia | RepOD "EEG in schizophrenia" (Olejarczyk 2017) | 14 SZ + 14 HC | subject |
+| `depression` | major depressive disorder | Mumtaz et al., figshare 4244171 (EC + EO) | ~34 MDD + ~30 HC | subject |
+| `dementia` | Alzheimer's / frontotemporal dementia | OpenNeuro ds004504 | 36 AD + 23 FTD + 29 HC | subject |
+
+Notes:
+* **MCI (CAUEEG)** and **MODMA** need signed data agreements, so they cannot be downloaded
+  unattended. The `dementia` task (ds004504) is the open neurodegenerative arm.
+* If `repod.icm.edu.pl` is unreachable, schizophrenia is skipped and everything else still runs.
+  To recover, put `h01.edf … s14.edf` in `data/eeg-schizophrenia/` (or set `QSX_SCHIZO_URL`) and
+  re-run.
+
+## The model matrix (12 models)
+* **Proposed:** `qspikexai`. It has two streams: a spiking stream (PLIF + SEW residual + temporal
+  attention) and a quantum stream (Morlet CWT, then a multi-head 8-qubit data re-uploading VQC).
+  A confidence-gated router combines them.
+* **Ablations:**
+  * `snn_only`, `quantum_only`: each stream on its own.
+  * `concat_fusion`: both streams, with no router.
+  * `classical_twin`: identical to the proposed model, but the VQC is replaced by an MLP with the
+    same inputs and outputs and about the same parameter count. This is the test of whether the
+    quantum layer helps.
+* **Baselines:** `eegnet`, `shallow_convnet`, `eeg_tcnet`, `resnet1d`, `vit1d`, `eeg_conformer`,
+  and `spectral_cnn` (a classical CNN on the same scalogram).
+
+## Evaluation protocol
+* Subject-level 5-fold stratified group CV. Each training split holds out subjects for
+  validation, and the test fold is never used for model selection. Repeated Apnea-ECG nights of
+  the same person are grouped together.
+* 3 seeds. Reported metrics:
+  * window-level macro-F1, balanced accuracy and AUC;
+  * subject-level metrics pooled over folds;
+  * for apnea, the apnea-index correlation and severity agreement;
+  * Wilcoxon tests of the proposed model against every other model.
+
+## Outputs
+* `results/qspikexai_summary.md` and `.csv`: paper tables.
+* `results/qspikexai_runs.csv` and `results/canonical_results.csv`: one row per run.
+* `results/xai/<task>/`: IG channel importance, band importance, per-class quantum-gate
+  attribution, qubit knock-out and router gate distributions.
+* `outputs/qspikexai/runs/<task>/<model>/seed*/fold*/`: config, history, metrics, best checkpoint
+  and test predictions.
+* W&B project `qspikexai`, grouped by task. Without a key, runs are logged offline. Upload them
+  later with `wandb sync outputs/qspikexai/runs/*/*/*/*/wandb/offline-run-*`.
+
+## Code map
 ```
-
----
-
-## 📊 3. Dataset Matrix & Directories
-
-The codebase is organized to search for datasets in the `data/` directory inside the repository. Below is a comprehensive overview of the four tasks:
-
-### Dataset Overview Table
-
-| Task ID | Clinical Disorder | Dataset Name | Download Method | Format | Direct Web Link / Source |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`sleep_apnea`** | Obstructive Sleep Apnea | PhysioNet Apnea-ECG | **Programmatic** (via copy/setup) | `.dat`, `.hea`, `.apn` | [PhysioNet Apnea-ECG](https://physionet.org/content/apnea-ecg/1.0.0/) |
-| **`schizophrenia`** | Schizophrenia | PhysioNet EEG-Schizophrenia | **Programmatic** (automatic) | `.edf` | [PhysioNet EEG-SCZ](https://physionet.org/content/eeg-schizophrenia/1.0.0/) |
-| **`mci`** | Mild Cognitive Impairment | CAUEEG Dataset | **Programmatic** (clone + script) | `.edf` (BIDS) | [GitHub caueeg-dataset](https://github.com/ipis-mjkim/caueeg-dataset) |
-| **`depression`** | Major Depressive Disorder | MODMA Dataset | ⚠️ **Manual** (Registration required) | `.mat` | [MODMA Portal](http://modma.lzu.edu.cn/data/index/) |
-| **`depression`** (Alt) | Major Depressive Disorder | Mumtaz Figshare | **Manual** (Direct zip download) | `.mat` | [Figshare EEG Depression](https://figshare.com/articles/dataset/eeg_data/4244883) |
-
----
-
-## 📁 4. Where to Place the Datasets (Directory Structure)
-
-Your friend should place the dataset files exactly as shown below:
-
+qspikexai/config.py            task registry (channels, fs, windows, labels)
+qspikexai/data/download.py     dataset downloaders (PhysioNet, figshare, OpenNeuro, RepOD)
+qspikexai/data/sources.py      per-dataset readers + label parsing
+qspikexai/data/prepare.py      filtering, resampling, robust scaling -> cache/
+qspikexai/data/dataset.py      windowing + subject-level CV splits
+qspikexai/models/              snn.py, quantum.py, spectral.py, qspikexai_net.py, baselines.py
+qspikexai/training/            trainer (AMP, resume, W&B) + metrics
+qspikexai/run_all.py           multi-GPU scheduler
+qspikexai/summarize.py         tables + statistics
+qspikexai/xai_report.py        explainability report
+tests/test_qspikexai.py        CPU test-suite (run automatically before training)
 ```
-EEG/ (Root repository folder)
-├── setup_and_run.sh
-├── requirements.txt
-├── STARTUP_GUIDE.md
-├── data/
-│   ├── apnea-ecg/
-│   │   ├── a01.dat
-│   │   ├── a01.hea
-│   │   ├── a01.apn
-│   │   └── (Rest of Apnea-ECG files...)
-│   │
-│   ├── eeg-schizophrenia/
-│   │   ├── s01.edf
-│   │   ├── h01.edf
-│   │   └── (Rest of Schizophrenia files...)
-│   │
-│   ├── caueeg/
-│   │   ├── download_caueeg.py
-│   │   ├── (Run "python download_caueeg.py" inside here to download EDFs)
-│   │   └── (Move the downloaded .edf files directly into data/caueeg/)
-│   │
-│   └── depression/
-│       ├── (Place MODMA MAT files, e.g., MODMA_EEG_1.mat, here)
-│       └── (OR extract Mumtaz .mat files directly into this directory)
-```
-
-> [!TIP]
-> **Disk Space Optimization:** If your friend's main partition has low space, they can store datasets on another hard drive and link it:
-> `ln -s /path/to/large/drive/datasets data`
-
----
-
-## 🧪 5. Verification: Pipeline Mock Dry-Run
-
-Before waiting for gigabytes of datasets to download, your friend can run a **Mock Run** to verify that their RTX 5050 GPU, SNN, and Quantum modules are working correctly. 
-
-Our data loader falls back to **safe mock data generation** when real data folders are missing or empty.
-
-### Run Model Shape & Compilation Tests:
-Verify that PyTorch, SNN, and Quantum circuits initialize and output correct shapes:
-```bash
-# Activate environment
-source venv/bin/activate
-
-# Run tests
-python3 -m unittest tests/test_models.py
-python3 -m unittest tests/test_dataloaders.py
-python3 -m unittest tests/test_xai.py
-```
-
-### Run Mock Proposed Model Training:
-Train QSpikeXAI-Net on synthetic/mock Sleep Apnea data for 2 epochs:
-```bash
-python3 experiments/run_proposed.py --task sleep_apnea --data-dir data/apnea-ecg --epochs 2 --folds 1
-```
-
----
-
-## 📈 6. Production Training & Execution Commands
-
-Once the datasets are configured, use the following commands to execute training.
-
-Ensure your virtual environment is active first:
-```bash
-source venv/bin/activate
-```
-
-### 1. Proposed Model (QSpikeXAI-Net)
-Runs the hybrid SNN + Quantum VQC model:
-```bash
-python3 experiments/run_proposed.py --task sleep_apnea --data-dir data/apnea-ecg/ --epochs 80 --folds 5 --use-wandb
-```
-*(Replace `sleep_apnea` with `schizophrenia`, `mci`, or `depression` as needed).*
-
-### 2. Baseline Comparisons
-Train comparative baseline architectures:
-```bash
-# Train EEGNet
-python3 experiments/run_baselines.py --task sleep_apnea --model eegnet --data-dir data/apnea-ecg/ --use-wandb
-
-# Train EEGTCNet
-python3 experiments/run_baselines.py --task sleep_apnea --model eeg_tcnet --data-dir data/apnea-ecg/ --use-wandb
-
-# Train ResNet1D
-python3 experiments/run_baselines.py --task sleep_apnea --model resnet1d --data-dir data/apnea-ecg/ --use-wandb
-
-# Train ViT1D
-python3 experiments/run_baselines.py --task sleep_apnea --model vit1d --data-dir data/apnea-ecg/ --use-wandb
-```
-
-### 3. Ablation Runs
-Test sub-components individually (SNN-only, Quantum-only, or Concatenated-fusion):
-```bash
-# SNN-only
-python3 experiments/run_ablations.py --task sleep_apnea --model snn_only --data-dir data/apnea-ecg/ --use-wandb
-
-# Quantum-only
-python3 experiments/run_ablations.py --task sleep_apnea --model quantum_only --data-dir data/apnea-ecg/ --use-wandb
-```
-
-### 4. Explainability (XAI) Attribution Extraction
-Run the XAI module using a trained model checkpoint to generate channel/temporal saliency and VQC gate attributions:
-```bash
-python3 experiments/run_xai.py --task sleep_apnea --checkpoint results/best_model_sleep_apnea_fold0.pt --data-dir data/apnea-ecg/
-```
-
----
-
-## 📈 7. Weights & Biases (W&B) Logging
-
-When you append `--use-wandb` to any training command, the training script logs metrics to W&B.
-* During the first execution of `setup_and_run.sh`, the terminal will ask if you want to initialize W&B.
-* If you chose to skip it during setup, you can log in anytime by running:
-  ```bash
-  python3 -m wandb login
-  ```
-  Paste your API key from [https://wandb.ai/authorize](https://wandb.ai/authorize) when prompted.

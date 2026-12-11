@@ -31,7 +31,8 @@ else
 fi
 
 # ── W&B setup ──
-export WANDB_API_KEY="${WANDB_API_KEY:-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}"
+# W&B key comes from the environment or .env (never commit keys)
+[[ -f .env ]] && { set -a; source .env; set +a; }
 export PYTHONWARNINGS="ignore::RuntimeWarning"
 
 # ── Common args ──

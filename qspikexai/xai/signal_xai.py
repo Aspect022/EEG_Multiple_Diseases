@@ -1,88 +1,81 @@
-import torch
-import numpy as np
+"""
+Signal-level explainability: saliency, Integrated Gradients, channel / band /
+time attribution.  Works for every model in the registry (all map raw
+(B,C,T) -> logits, and the CWT is differentiable, so gradients reach the raw
+signal through both streams - in v1 the CWT ran in NumPy and the quantum
+stream was invisible to input attributions).
+"""
+from __future__ import annotations
 
-def input_saliency(model, x: torch.Tensor, target_class=None) -> np.ndarray:
-    """
-    Vanilla gradient saliency map.
-    
-    Args:
-        model: any model that returns logits or (logits, gate)
-        x:     (B, C, T) input raw EEG
-    Returns:
-        sal:   (B, C, T) absolute gradient values
-    """
+import numpy as np
+import torch
+
+FREQ_BANDS = {"delta": (0.5, 4.0), "theta": (4.0, 8.0), "alpha": (8.0, 13.0),
+              "beta": (13.0, 30.0), "gamma": (30.0, 45.0)}
+
+
+def _logits(model, x, **kw):
+    out = model(x, **kw) if kw else model(x)
+    return out[0] if isinstance(out, tuple) else out
+
+
+def _targets(logits, target):
+    if target is None:
+        return logits.argmax(-1)
+    if isinstance(target, int):
+        return torch.full((logits.shape[0],), target, device=logits.device, dtype=torch.long)
+    return target.to(logits.device)
+
+
+def input_saliency(model, x: torch.Tensor, target=None) -> np.ndarray:
     model.eval()
     x = x.clone().detach().requires_grad_(True)
-    logits = model(x)
-    if isinstance(logits, tuple): 
-        logits = logits[0]   # Handle (logits, gate) output
-        
-    if target_class is None:
-        target_class = logits.argmax(dim=-1)
-        
-    # sum of scores for target class across batch
-    score = logits[torch.arange(logits.shape[0]), target_class].sum()
-    
-    model.zero_grad()
-    score.backward()
-    
+    lg = _logits(model, x)
+    t = _targets(lg, target)
+    lg.gather(1, t[:, None]).sum().backward()
     return x.grad.detach().abs().cpu().numpy()
 
-def integrated_gradients(model, x: torch.Tensor, baseline=None, steps: int = 32) -> np.ndarray:
-    """
-    Integrated Gradients (Sundararajan et al. 2017) on input signal.
-    """
+
+def integrated_gradients(model, x: torch.Tensor, target=None, baseline=None, steps: int = 32) -> np.ndarray:
+    """Signed IG attributions (B,C,T); |IG| summed gives channel/time importance."""
     model.eval()
-    if baseline is None:
-        baseline = torch.zeros_like(x)
-        
-    grads = []
-    # Linear interpolation paths between baseline and input
-    for alpha in torch.linspace(0, 1, steps, device=x.device):
-        xi = (baseline + alpha * (x - baseline)).clone().detach().requires_grad_(True)
-        logits = model(xi)
-        if isinstance(logits, tuple):
-            logits = logits[0]
-            
-        score = logits.max(dim=-1).values.sum()
-        model.zero_grad()
-        score.backward()
-        grads.append(xi.grad.detach())
-        
-    avg_grad = torch.stack(grads).mean(dim=0)
-    ig = ((x - baseline) * avg_grad).abs().detach().cpu().numpy()
-    return ig
+    baseline = torch.zeros_like(x) if baseline is None else baseline
+    with torch.no_grad():
+        t = _targets(_logits(model, x), target)
+    total = torch.zeros_like(x)
+    for a in torch.linspace(1.0 / steps, 1.0, steps, device=x.device):
+        xi = (baseline + a * (x - baseline)).detach().requires_grad_(True)
+        lg = _logits(model, xi)
+        g, = torch.autograd.grad(lg.gather(1, t[:, None]).sum(), xi)
+        total += g
+    return ((x - baseline) * total / steps).detach().cpu().numpy()
 
-FREQ_BANDS = {
-    'delta': (0.5, 4.0),
-    'theta': (4.0, 8.0),
-    'alpha': (8.0, 13.0),
-    'beta':  (13.0, 30.0),
-    'gamma': (30.0, 45.0),
-}
 
-def channel_band_summary(saliency_map: np.ndarray, freqs: np.ndarray) -> dict:
-    """
-    Summarise saliency across EEG channels and frequency bands.
-    
-    Args:
-        saliency_map: (B, C, F, T) - CWT scalogram saliency map
-        freqs:        (F,) - frequency axis values in Hz
-    Returns:
-        dict: channel_scores, band_scores, and time_scores
-    """
-    # Average across batch
-    s = saliency_map.mean(axis=0)   # (C, F, T)
-    channel_scores = s.mean(axis=(1, 2)).tolist()
-    time_scores    = s.mean(axis=(0, 1)).tolist()
-    
-    band_scores    = {}
-    for band, (lo, hi) in FREQ_BANDS.items():
-        mask = (freqs >= lo) & (freqs < hi)
-        band_scores[band] = float(s[:, mask, :].mean()) if mask.any() else 0.0
-        
-    return {
-        'channel_scores': channel_scores,
-        'band_scores':    band_scores,
-        'time_scores':    time_scores,
-    }
+def scalogram_attribution(model, x: torch.Tensor, target=None) -> np.ndarray | None:
+    """Gradient x input on the quantum stream's scalogram -> (B,C,F,time_bins)."""
+    qs = getattr(model, "quantum_stream", None)
+    if qs is None:
+        return None
+    model.eval()
+    scal = qs.cwt(x).detach().requires_grad_(True)
+    out = model.forward_train(x, scalogram=scal)
+    t = _targets(out["logits"], target)
+    g, = torch.autograd.grad(out["logits"].gather(1, t[:, None]).sum(), scal)
+    return (g * scal).detach().abs().cpu().numpy()
+
+
+def channel_band_summary(attr_cft: np.ndarray, freqs: np.ndarray, channels) -> dict:
+    """attr_cft: (B,C,F,T) -> channel, band and time importance (normalised to sum 1)."""
+    s = np.abs(attr_cft).mean(0)
+    ch = s.mean((1, 2))
+    bands = {b: float(s[:, (freqs >= lo) & (freqs < hi), :].mean()) if ((freqs >= lo) & (freqs < hi)).any()
+             else 0.0 for b, (lo, hi) in FREQ_BANDS.items()}
+    tot = sum(bands.values()) or 1.0
+    return {"channel_scores": dict(zip(channels, (ch / (ch.sum() or 1)).round(5).tolist())),
+            "band_scores": {k: v / tot for k, v in bands.items()},
+            "time_scores": s.mean((0, 1)).tolist()}
+
+
+def channel_importance(ig: np.ndarray, channels) -> dict:
+    c = np.abs(ig).sum(-1).mean(0)
+    return dict(zip(channels, (c / (c.sum() or 1)).round(5).tolist()))

@@ -64,6 +64,8 @@ results/wandb_export_*.csv
 #   outputs/results/experiment_summary.json
 #   outputs/results/experiment_summary.md
 # ==============================================
+# raw data: never tracked. `/data` (no trailing slash) also covers a symlinked data dir.
+/data
 data/
 outputs/
 checkpoints/
@@ -71,3 +73,12 @@ wandb/
 tensorboard/
 *.pt
 *.pth
+
+# ==============================================
+# QSpikeXAI v2 pipeline
+# ==============================================
+.env
+.env.tmp
+.venv/
+cache/
+results/quick/

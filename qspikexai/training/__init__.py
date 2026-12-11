@@ -1,1 +1,1 @@
-# training init
+"""Training loop and metrics."""
