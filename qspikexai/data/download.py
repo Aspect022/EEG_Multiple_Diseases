@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -208,7 +209,7 @@ def get_mumtaz(dest: str) -> dict:
 
 
 # ------------------------------------------------------------------- OpenNeuro
-def get_openneuro(ds: str, dest: str) -> dict:
+def get_openneuro(ds: str, dest: str, include: str | None = None) -> dict:
     """List the public openneuro.org S3 bucket over HTTPS; raw data only."""
     ns = {"s3": "http://s3.amazonaws.com/doc/2006-03-01/"}
     jobs, token = [], None
@@ -224,6 +225,8 @@ def get_openneuro(ds: str, dest: str) -> dict:
                 size = int(c.find("s3:Size", ns).text)
                 rel = key[len(ds) + 1:]
                 if not rel or rel.endswith("/") or rel.startswith("derivatives/"):
+                    continue
+                if include and not re.search(include, rel):
                     continue
                 url = "https://s3.amazonaws.com/openneuro.org/" + urllib.parse.quote(key)
                 jobs.append((url, os.path.join(dest, rel), {"size": size}))
@@ -306,12 +309,48 @@ def _extract(zpath: str, dest: str) -> None:
 
 
 # ---------------------------------------------------------------------- main
+def get_cinc2018(dest: str) -> dict:
+    """994 training PSGs: signals (.mat/.hea) + annotations (.arousal).
+
+    The per-sample '-arousal.mat' target vectors (~half the size) are skipped.
+    """
+    def keep(rel: str) -> bool:
+        return rel.startswith("training/") and rel.endswith((".mat", ".hea", ".arousal")) \
+            and not rel.endswith("-arousal.mat")
+    return physionet("challenge-2018", "1.0.0", dest, keep)
+
+
+def get_chbmit(dest: str) -> dict:
+    def keep(rel: str) -> bool:
+        return rel.endswith((".edf", "-summary.txt")) and rel.startswith("chb")
+    return physionet("chbmit", "1.0.0", dest, keep)
+
+
+def get_parkinsons(dest: str) -> dict:
+    rest = r"(^participants\.tsv$|task-[Rr]est_eeg\.(set|fdt|bdf)$)"
+    a = get_openneuro("ds003490", os.path.join(dest, "ds003490"), include=rest)
+    b = get_openneuro("ds002778", os.path.join(dest, "ds002778"), include=rest)
+    return {k: (a[k] + b[k]) for k in ("downloaded", "skipped", "failed", "errors")}
+
+
+def _free_gb(path: str) -> float:
+    p = path
+    while not os.path.exists(p):
+        p = os.path.dirname(p) or "."
+    return shutil.disk_usage(p).free / 1e9
+
+
 DOWNLOADERS = {
     "sleep_apnea": get_apnea_ecg,
     "sleep_apnea_eeg": get_ucddb,
     "schizophrenia": get_schizophrenia,
     "depression": get_mumtaz,
     "dementia": lambda d: get_openneuro("ds004504", d),
+    "parkinsons": get_parkinsons,
+    "depression_bdi": lambda d: get_openneuro(
+        "ds003478", d, include=r"(^participants\.tsv$|task-Rest_run-01_eeg\.(set|fdt)$)"),
+    "sleep_apnea_psg": get_cinc2018,
+    "epilepsy": get_chbmit,
 }
 
 MANUAL_HELP = {
@@ -332,6 +371,16 @@ def main(argv=None) -> int:
     for t in tasks:
         spec = TASKS[t]
         dest = os.path.join(data_root(), spec.data_subdir)
+        need = spec.extra.get("min_free_gb", 0)
+        if need and not os.path.isdir(dest) and _free_gb(data_root()) < need:
+            msg = f"needs ~{need} GB free disk, only {_free_gb(data_root()):.0f} GB available - skipped"
+            _log(f"=== {t}: {msg}")
+            status[t] = {"ok": False, "errors": [msg], "time": time.strftime("%F %T")}
+            disk = json.load(open(status_path)) if os.path.exists(status_path) else {}
+            disk[t] = status[t]
+            os.makedirs(data_root(), exist_ok=True)
+            json.dump(disk, open(status_path, "w"), indent=2)
+            continue
         _log(f"=== {t}: {spec.dataset} -> {dest}")
         try:
             st = DOWNLOADERS[t](dest)
@@ -346,8 +395,12 @@ def main(argv=None) -> int:
             if t in MANUAL_HELP:
                 _log("  manual fallback: " + MANUAL_HELP[t])
         os.makedirs(data_root(), exist_ok=True)
-        with open(status_path, "w") as f:
-            json.dump(status, f, indent=2)
+        # merge with what other (parallel) download processes recorded meanwhile
+        disk = json.load(open(status_path)) if os.path.exists(status_path) else {}
+        disk[t] = status.get(t)
+        with open(status_path + f".{os.getpid()}", "w") as f:
+            json.dump(disk, f, indent=2)
+        os.replace(status_path + f".{os.getpid()}", status_path)
     return 0
 
 

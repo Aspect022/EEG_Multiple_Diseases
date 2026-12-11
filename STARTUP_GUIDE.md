@@ -1,26 +1,27 @@
 # QSpikeXAI-Net v2 — Startup Guide (GPU cluster)
 
-**One command does everything.** It downloads data, preprocesses, tests, trains every model on
-every GPU, then writes the summary tables and the XAI report. It detaches from your terminal and
-survives logout.
+**One command does everything.** It pulls the latest code, decrypts the W&B key, downloads all
+datasets, preprocesses, tests, trains every model on every GPU, and writes the tables and XAI
+report. It runs under `nohup` + `setsid`, so closing the terminal or SSH session does not stop it.
 
 ```bash
 git clone https://github.com/Aspect022/EEG_Multiple_Diseases.git EEG && cd EEG
-cp .env.example .env && nano .env        # paste WANDB_API_KEY (never commit .env)
-bash run_everything.sh
+bash start.sh --save-pass     # first time only: asks the .env.enc passphrase, saves it (chmod 600)
 tail -f logs/run_everything.log
 ```
-
-Re-running the same command after a crash or reboot resumes where it stopped. Finished runs are
-skipped, and interrupted runs resume from their last epoch.
+After that, `bash start.sh` alone needs no input. Re-running it after a crash or reboot resumes
+where it stopped.
 
 | Command | Purpose |
 |---|---|
-| `bash run_everything.sh --quick` | 15-minute smoke run of the full chain (3 epochs, 1 seed), written to `outputs/qspikexai_quick/` |
-| `bash run_everything.sh --tasks depression,dementia --models qspikexai,eegnet` | subset |
-| `bash run_everything.sh --seeds 5 --jobs-per-gpu 4` | more seeds / denser GPU packing |
-| `kill $(cat logs/run_everything.pid); pkill -f qspikexai.train` | stop |
-| `grep -c '"done"' outputs/qspikexai/status.json` | count finished runs |
+| `bash start.sh` | start or resume (detached) |
+| `bash start.sh --status` | count finished / failed runs |
+| `bash start.sh --stop` | stop everything |
+| `bash start.sh --quick` | smoke run of the whole chain (3 epochs, 1 seed, small datasets only) |
+| `bash start.sh --tasks depression,parkinsons --models qspikexai,eegnet` | subset |
+| `bash start.sh --seeds 5 --jobs-per-gpu 4` | more seeds / denser GPU packing |
+
+W&B logs to the project **`EEG_new`**. Runs are grouped by task, and the job type is the model.
 
 ## Requirements
 Linux, Python ≥ 3.9 with `venv`, NVIDIA driver, and about 30 GB of free disk for raw data plus
@@ -35,6 +36,13 @@ cache. No other setup is needed: CUDA PyTorch and all packages go into `.venv/`.
 | `schizophrenia` | schizophrenia | RepOD "EEG in schizophrenia" (Olejarczyk 2017) | 14 SZ + 14 HC | subject |
 | `depression` | major depressive disorder | Mumtaz et al., figshare 4244171 (EC + EO) | ~34 MDD + ~30 HC | subject |
 | `dementia` | Alzheimer's / frontotemporal dementia | OpenNeuro ds004504 | 36 AD + 23 FTD + 29 HC | subject |
+| `parkinsons` | Parkinson's disease (OFF medication) | OpenNeuro ds003490 + ds002778 | 40 PD + 41 HC | subject |
+| `depression_bdi` | depression (BDI ≤ 6 vs ≥ 13) | OpenNeuro ds003478 | ~120 screened | subject |
+| `sleep_apnea_psg` | apnea/hypopnea from 6-ch EEG + ECG | PhysioNet CinC 2018 (~135 GB) | 994 PSGs | 30-s window |
+| `epilepsy` | seizure detection, cross-patient | PhysioNet CHB-MIT (~42 GB) | 23 patients, 198 seizures | 10-s window |
+
+The two large datasets download in the background while the other tasks train. They are skipped
+automatically if the disk lacks space (about 250 GB and 80 GB free, respectively).
 
 Notes:
 * **MCI (CAUEEG)** and **MODMA** need signed data agreements, so they cannot be downloaded

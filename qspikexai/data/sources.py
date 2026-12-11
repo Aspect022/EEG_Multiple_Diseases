@@ -285,10 +285,193 @@ def eeglab_load(rec: Recording, channels):
     return pick_channels(raw.get_data(), raw.ch_names, channels), float(raw.info["sfreq"]), None
 
 
+def _read_any(path: str):
+    """MNE reader chosen by extension (.edf/.rec, .bdf, .set)."""
+    mne = _mne()
+    low = path.lower()
+    if low.endswith(".bdf"):
+        return mne.io.read_raw_bdf(path, preload=True, verbose="ERROR")
+    if low.endswith(".set"):
+        return mne.io.read_raw_eeglab(path, preload=True, verbose="ERROR")
+    return _read_edf(path)
+
+
+def generic_eeg_load(rec: Recording, channels):
+    raw = _read_any(rec.path)
+    return pick_channels(raw.get_data(), raw.ch_names, channels), float(raw.info["sfreq"]), None
+
+
+def _tsv(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        return []
+    with open(path, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh, delimiter="\t"))
+
+
+# ================================== Parkinson's (OpenNeuro ds003490 + ds002778)
+def parkinsons_discover(root: str) -> list[Recording]:
+    recs = []
+    # ds003490 (Cavanagh): Group PD/CTL; PD recorded ON and OFF medication -> use OFF
+    r1 = os.path.join(root, "ds003490")
+    for row in _tsv(os.path.join(r1, "participants.tsv")):
+        sid, grp = row.get("participant_id"), (row.get("Group") or "").strip().upper()
+        if grp not in ("PD", "CTL"):
+            continue
+        ses = "ses-01"
+        if grp == "PD":
+            ses = "ses-01" if (row.get("sess1_Med") or "").strip().upper() == "OFF" else "ses-02"
+        f = sorted(glob.glob(os.path.join(r1, sid, ses, "eeg", "*task-Rest_eeg.set")))
+        if f:
+            lab = int(grp == "PD")
+            recs.append(Recording(f"ds003490_{sid}", f"ds003490_{sid}", lab, lab, f[0], {"site": "ds003490"}))
+    # ds002778 (UCSD): sub-hcN (ses-hc) / sub-pdN (ses-off = off medication)
+    r2 = os.path.join(root, "ds002778")
+    for row in _tsv(os.path.join(r2, "participants.tsv")):
+        sid = row.get("participant_id") or ""
+        lab = 1 if sid.startswith("sub-pd") else 0 if sid.startswith("sub-hc") else None
+        if lab is None:
+            continue
+        ses = "ses-off" if lab else "ses-hc"
+        f = sorted(glob.glob(os.path.join(r2, sid, ses, "eeg", "*task-rest_eeg.bdf")))
+        if f:
+            recs.append(Recording(f"ds002778_{sid}", f"ds002778_{sid}", lab, lab, f[0], {"site": "ds002778"}))
+    return recs
+
+
+# ================================= Depression by BDI (OpenNeuro ds003478)
+def depression_bdi_discover(root: str) -> list[Recording]:
+    from ..config import TASKS
+    lo, hi = TASKS["depression_bdi"].extra["bdi_low"], TASKS["depression_bdi"].extra["bdi_high"]
+    recs = []
+    for row in _tsv(os.path.join(root, "participants.tsv")):
+        sid = row.get("participant_id")
+        try:
+            bdi = float(row.get("BDI", "nan"))
+        except ValueError:
+            continue
+        if not np.isfinite(bdi) or lo < bdi < hi:
+            continue
+        lab = int(bdi >= hi)
+        f = sorted(glob.glob(os.path.join(root, sid, "eeg", "*task-Rest_run-01_eeg.set")))
+        if f:
+            recs.append(Recording(sid, sid, lab, lab, f[0], {"bdi": bdi}))
+    return recs
+
+
+# ======================================= CinC 2018 PSG (PhysioNet challenge-2018)
+CINC_CHANNELS = {"F3": "F3-M2", "F4": "F4-M1", "C3": "C3-M2", "C4": "C4-M1",
+                 "O1": "O1-M2", "O2": "O2-M1", "ECG": "ECG"}
+_CINC_EVENTS = ("resp_obstructiveapnea", "resp_centralapnea", "resp_mixedapnea", "resp_hypopnea")
+
+
+def cinc2018_discover(root: str) -> list[Recording]:
+    recs = []
+    for hea in sorted(glob.glob(os.path.join(root, "training", "tr*", "tr*.hea"))):
+        rid = os.path.splitext(os.path.basename(hea))[0]
+        base = hea[:-4]
+        if os.path.exists(base + ".mat") and os.path.exists(base + ".arousal"):
+            recs.append(Recording(rid, rid, -1, 0, base))
+    return recs
+
+
+def cinc_event_seconds(aux_notes, samples, fs: float, n_sec: int) -> np.ndarray:
+    lab = np.zeros(n_sec, dtype=np.int8)
+    open_at = {}
+    for note, smp in zip(aux_notes, samples):
+        note = (note or "").strip()
+        if note.startswith("(") and note[1:] in _CINC_EVENTS:
+            open_at[note[1:]] = smp
+        elif note.endswith(")") and note[:-1] in _CINC_EVENTS and note[:-1] in open_at:
+            a = int(open_at.pop(note[:-1]) / fs)
+            b = int(np.ceil(smp / fs))
+            lab[a:b] = 1
+    return lab
+
+
+def cinc2018_load(rec: Recording, channels):
+    import wfdb
+    names = [CINC_CHANNELS[c] for c in channels]
+    hdr = wfdb.rdheader(rec.path)
+    present = [n for n in names if n in hdr.sig_name]
+    r = wfdb.rdrecord(rec.path, channel_names=present)
+    data = r.p_signal.T
+    sig = np.full((len(channels), data.shape[1]), np.nan)
+    for i, n in enumerate(names):
+        if n in r.sig_name:
+            sig[i] = data[r.sig_name.index(n)]
+    ann = wfdb.rdann(rec.path, "arousal")
+    n_sec = int(np.ceil(data.shape[1] / r.fs))
+    return sig, float(r.fs), cinc_event_seconds(ann.aux_note, ann.sample, r.fs, n_sec)
+
+
+# ============================================= Epilepsy (PhysioNet CHB-MIT)
+_SEIZ = re.compile(r"Seizure(?:\s+\d+)?\s+(Start|End)\s+Time:\s*(\d+)\s*seconds", re.I)
+
+
+def parse_chb_summary(path: str) -> dict:
+    """{edf_name: [(start_s, end_s), ...]} for every file listed in a summary."""
+    out, cur, start = {}, None, None
+    for line in open(path, encoding="latin-1"):
+        line = line.strip()
+        if line.lower().startswith("file name:"):
+            cur = line.split(":", 1)[1].strip()
+            out[cur] = []
+            continue
+        m = _SEIZ.search(line)
+        if m and cur:
+            if m.group(1).lower() == "start":
+                start = int(m.group(2))
+            elif start is not None:
+                out[cur].append((start, int(m.group(2))))
+                start = None
+    return out
+
+
+def chbmit_discover(root: str) -> list[Recording]:
+    recs = []
+    for summ in sorted(glob.glob(os.path.join(root, "chb*", "chb*-summary.txt"))):
+        pdir = os.path.dirname(summ)
+        patient = os.path.basename(pdir)
+        person = "chb01" if patient == "chb21" else patient      # same girl, 1.5 years later
+        for fname, seizures in parse_chb_summary(summ).items():
+            f = os.path.join(pdir, fname)
+            if os.path.exists(f):
+                recs.append(Recording(os.path.splitext(fname)[0], person, -1, 0, f,
+                                      {"n_seizures": len(seizures),
+                                       "seizures": ";".join(f"{a}-{b}" for a, b in seizures)}))
+    return recs
+
+
+def pick_bipolar(data: np.ndarray, ch_names: list[str], wanted: tuple) -> np.ndarray:
+    """Exact bipolar-label match; MNE suffixes duplicates as 'T8-P8-0', 'T8-P8-1'."""
+    norm = [re.sub(r"-\d+$", "", c.strip().upper()) for c in ch_names]
+    out = np.full((len(wanted), data.shape[1]), np.nan, dtype=np.float64)
+    for i, w in enumerate(wanted):
+        if w.upper() in norm:
+            out[i] = data[norm.index(w.upper())]
+    return out
+
+
+def chbmit_load(rec: Recording, channels):
+    raw = _read_edf(rec.path)
+    fs = float(raw.info["sfreq"])
+    data = raw.get_data()
+    n_sec = int(np.ceil(data.shape[1] / fs))
+    lab = np.zeros(n_sec, dtype=np.int8)
+    for seg in filter(None, rec.info.get("seizures", "").split(";")):
+        a, b = (int(v) for v in seg.split("-"))
+        lab[a:b] = 1
+    return pick_bipolar(data, raw.ch_names, channels), fs, lab
+
+
 SOURCES = {
     "sleep_apnea": (apnea_ecg_discover, apnea_ecg_load),
     "sleep_apnea_eeg": (ucddb_discover, ucddb_load),
     "schizophrenia": (schizophrenia_discover, eeg_edf_load),
     "depression": (depression_discover, eeg_edf_load),
     "dementia": (dementia_discover, eeglab_load),
+    "parkinsons": (parkinsons_discover, generic_eeg_load),
+    "depression_bdi": (depression_bdi_discover, eeglab_load),
+    "sleep_apnea_psg": (cinc2018_discover, cinc2018_load),
+    "epilepsy": (chbmit_discover, chbmit_load),
 }

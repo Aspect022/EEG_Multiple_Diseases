@@ -39,9 +39,13 @@ for a in "$@"; do [[ "$a" == "--foreground" ]] && FOREGROUND=1; done
 
 # ---------------------------------------------------- decrypt W&B key (.env.enc)
 # .env.enc = openssl AES-256-CBC, PBKDF2-SHA256 600k iterations, base64 (same scheme as
-# CardioEquation).  Passphrase from $QSX_ENV_PASS, or asked once here BEFORE detaching.
+# CardioEquation).  Passphrase, first found of:
+#   $QSX_ENV_PASS  |  ~/.qsx_env_pass (chmod 600, one line)  |  asked once here BEFORE detaching
 if [[ ! -f .env && -f .env.enc ]]; then
     PASS="${QSX_ENV_PASS:-}"
+    if [[ -z "$PASS" && -f "$HOME/.qsx_env_pass" ]]; then
+        PASS="$(head -n1 "$HOME/.qsx_env_pass" | tr -d '\r\n')"
+    fi
     if [[ -z "$PASS" && -t 0 ]]; then
         read -r -s -p "Passphrase for .env.enc (Enter = run without W&B): " PASS; echo
     fi
@@ -72,19 +76,16 @@ fi
 trap '' HUP
 
 # ---------------------------------------------------------------- args
-QUICK=0; RUN_ARGS=()
+QUICK=0; RUN_ARGS=(); TASKS="all"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --quick)      QUICK=1; shift ;;
         --foreground) shift ;;
-        --tasks|--models|--seeds|--folds|--epochs|--jobs-per-gpu|--batch-size|--patience|--num-workers)
+        --tasks)      TASKS="$2"; shift 2 ;;
+        --models|--seeds|--folds|--epochs|--jobs-per-gpu|--batch-size|--patience|--num-workers)
                       RUN_ARGS+=("$1" "$2"); shift 2 ;;
         *)            echo "unknown option $1"; exit 2 ;;
     esac
-done
-TASKS="all"
-for ((i=0; i<${#RUN_ARGS[@]}; i++)); do
-    [[ "${RUN_ARGS[$i]}" == "--tasks" ]] && TASKS="${RUN_ARGS[$((i+1))]}"
 done
 if [[ "$QUICK" == "1" ]]; then
     RUN_ARGS+=(--epochs 3 --seeds 1 --max-steps-per-epoch 20)
@@ -134,7 +135,7 @@ if [[ -f .env ]]; then
     source .env; set +a
     echo "loaded .env"
 fi
-export WANDB_PROJECT="${WANDB_PROJECT:-qspikexai}"
+export WANDB_PROJECT="${QSX_WANDB_PROJECT:-EEG_new}"      # overrides any value in .env
 export WANDB_SILENT=true
 if [[ -n "${WANDB_API_KEY:-}" ]]; then
     if python -c "import os,wandb,sys; sys.exit(0 if wandb.login(key=os.environ['WANDB_API_KEY'], relogin=True, verify=True) else 1)" >/dev/null 2>&1; then
@@ -153,13 +154,43 @@ else
 fi
 
 # ---------------------------------------------------------------- 3. data
-step "3/8 Downloading datasets"
-python -m qspikexai.data.download --tasks "$TASKS" || echo "download step reported errors (continuing)"
-cat data/DOWNLOAD_STATUS.json 2>/dev/null || true
+# Small datasets are fetched first so training starts within the hour; the two
+# large ones (CinC 2018 ~135 GB, CHB-MIT ~42 GB) download + preprocess in the
+# background while the GPUs work, and their runs are scheduled afterwards.
+SPLIT=$(python - "$TASKS" "$QUICK" <<'EOF'
+import sys
+from qspikexai.config import TASKS
+sel, quick = sys.argv[1], sys.argv[2] == "1"
+ts = list(TASKS) if sel == "all" else [t.strip() for t in sel.split(",") if t.strip()]
+bad = [t for t in ts if t not in TASKS]
+if bad:
+    sys.exit(f"unknown task(s): {bad}")
+small = [t for t in ts if not TASKS[t].extra.get("big")]
+big = [t for t in ts if TASKS[t].extra.get("big") and not (quick and sel == "all")]
+print(",".join(small) + " " + ",".join(big))
+EOF
+) || die "bad --tasks"
+SMALL_TASKS="${SPLIT%% *}"; BIG_TASKS="${SPLIT#* }"
+echo "small datasets: ${SMALL_TASKS:-none}"
+echo "large datasets: ${BIG_TASKS:-none} (background)"
+WORKERS=$(( $(nproc) > 32 ? 32 : $(nproc) ))
 
-step "4/8 Preprocessing"
-python -m qspikexai.data.prepare --tasks "$TASKS" --workers "$(( $(nproc) > 32 ? 32 : $(nproc) ))" \
-    || echo "prepare step reported errors (continuing)"
+BIG_PID=""
+if [[ -n "$BIG_TASKS" ]]; then
+    ( python -m qspikexai.data.download --tasks "$BIG_TASKS"
+      python -m qspikexai.data.prepare --tasks "$BIG_TASKS" --workers "$WORKERS" ) \
+        > logs/large_datasets.log 2>&1 &
+    BIG_PID=$!
+    echo "large-dataset download running (PID $BIG_PID) -> logs/large_datasets.log"
+fi
+
+if [[ -n "$SMALL_TASKS" ]]; then
+    step "3/8 Downloading datasets"
+    python -m qspikexai.data.download --tasks "$SMALL_TASKS" || echo "download step reported errors (continuing)"
+    step "4/8 Preprocessing"
+    python -m qspikexai.data.prepare --tasks "$SMALL_TASKS" --workers "$WORKERS" \
+        || echo "prepare step reported errors (continuing)"
+fi
 
 # ---------------------------------------------------------------- 5. tests
 step "5/8 Test-suite (CPU)"
@@ -168,7 +199,17 @@ CUDA_VISIBLE_DEVICES="" WANDB_MODE=disabled python -m pytest -q -p no:cacheprovi
 
 # ---------------------------------------------------------------- 6. train
 step "6/8 Training the experiment matrix"
-python -m qspikexai.run_all ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} --skip-summary || echo "run_all exited with errors"
+if [[ -n "$SMALL_TASKS" ]]; then
+    python -m qspikexai.run_all --tasks "$SMALL_TASKS" ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} --skip-summary \
+        || echo "run_all exited with errors"
+fi
+if [[ -n "$BIG_PID" ]]; then
+    step "6b/8 Waiting for the large datasets"
+    wait "$BIG_PID"; tail -n 20 logs/large_datasets.log
+    python -m qspikexai.run_all --tasks "$BIG_TASKS" ${RUN_ARGS[@]+"${RUN_ARGS[@]}"} --skip-summary \
+        || echo "run_all exited with errors"
+fi
+cat data/DOWNLOAD_STATUS.json 2>/dev/null || true
 
 # ---------------------------------------------------------------- 7. summary
 step "7/8 Summary tables"

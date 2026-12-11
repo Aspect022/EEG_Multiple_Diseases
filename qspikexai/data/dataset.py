@@ -40,16 +40,13 @@ def window_index(entry: dict, spec: TaskSpec, labels: np.ndarray | None):
         centre = np.clip(centre, 0, len(labels) - 1)
         y = labels[centre].astype(np.int64)
     elif spec.label_rule == "min_overlap":
-        y = np.empty(len(starts), np.int64)
         csum = np.concatenate([[0], np.cumsum(labels == 1)])
         scored = np.concatenate([[0], np.cumsum(labels >= 0)])
-        for i, s in enumerate(starts):
-            a = int(s / fs)
-            b = min(len(labels), int(np.ceil((s + win) / fs)))
-            if scored[b] - scored[a] < (b - a) * 0.5:
-                y[i] = -1
-            else:
-                y[i] = int(csum[b] - csum[a] >= spec.min_overlap_sec)
+        a = (starts / fs).astype(np.int64)
+        b = np.minimum(len(labels), np.ceil((starts + win) / fs).astype(np.int64))
+        a = np.minimum(a, b)
+        y = (csum[b] - csum[a] >= spec.min_overlap_sec).astype(np.int64)
+        y[(scored[b] - scored[a]) < (b - a) * 0.5] = -1
     else:
         raise ValueError(spec.label_rule)
     keep = y >= 0

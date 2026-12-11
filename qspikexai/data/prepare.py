@@ -75,7 +75,7 @@ def _process(task: str, rec: Recording, out_dir: str) -> dict:
     sig, mask = preprocess(raw, fs_in, spec)
     if mask.sum() == 0:
         raise RuntimeError("no usable channel")
-    np.save(sig_path, sig)
+    np.save(sig_path, sig.astype(np.float16))      # values are clipped to +-20: fp16 is exact enough
     entry = {
         "rec_id": rec.rec_id, "subject": rec.subject, "label": int(rec.label),
         "strat": int(rec.strat), "n_samples": int(sig.shape[1]),

@@ -82,3 +82,5 @@ tensorboard/
 .venv/
 cache/
 results/quick/
+.env.old
+.qsx_env_pass

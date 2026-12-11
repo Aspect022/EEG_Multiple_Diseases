@@ -239,3 +239,45 @@ def test_xai_on_untrained_model():
     assert qa["theta_attribution"].shape == tuple(m.quantum_stream.vqc.theta.shape)
     assert qa["theta_attribution"].sum() > 0
     assert qubit_knockout(m, x).shape == (m.quantum_stream.vqc.n_qubits,)
+
+
+# ------------------------------------------------------ new dataset parsers
+def test_chbmit_summary_parser(tmp_path):
+    from qspikexai.data.sources import parse_chb_summary
+    p = tmp_path / "chb12-summary.txt"
+    p.write_text("""File Name: chb01_03.edf
+File Start Time: 13:43:04
+Number of Seizures in File: 1
+Seizure Start Time: 2996 seconds
+Seizure End Time: 3036 seconds
+
+File Name: chb12_27.edf
+Number of Seizures in File: 2
+Seizure 1 Start Time: 916 seconds
+Seizure 1 End Time:  951 seconds
+Seizure 2 Start Time: 1097 seconds
+Seizure 2 End Time: 1123 seconds
+
+File Name: chb12_28.edf
+Number of Seizures in File: 0
+""")
+    assert parse_chb_summary(str(p)) == {"chb01_03.edf": [(2996, 3036)],
+                                         "chb12_27.edf": [(916, 951), (1097, 1123)], "chb12_28.edf": []}
+
+
+def test_cinc_event_pairs():
+    from qspikexai.data.sources import cinc_event_seconds
+    notes = ["W", "(resp_hypopnea", "resp_hypopnea)", "(arousal_rera", "arousal_rera)",
+             "(resp_obstructiveapnea", "resp_obstructiveapnea)"]
+    fs = 200
+    samples = [0, 10 * fs, 25 * fs, 30 * fs, 40 * fs, 50 * fs, 62 * fs]
+    lab = cinc_event_seconds(notes, samples, fs, 100)
+    assert lab[10:25].all() and lab[50:62].all()
+    assert lab.sum() == 15 + 12                     # RERA arousals are not respiratory events
+
+
+def test_bipolar_channel_picking():
+    from qspikexai.data.sources import pick_bipolar
+    data = np.arange(4)[:, None] * np.ones((4, 5))
+    out = pick_bipolar(data, ["FP1-F7", "T8-P8-0", "T8-P8-1", "CZ-PZ"], ("CZ-PZ", "T8-P8", "FZ-CZ"))
+    assert out[0, 0] == 3 and out[1, 0] == 1 and np.isnan(out[2]).all()

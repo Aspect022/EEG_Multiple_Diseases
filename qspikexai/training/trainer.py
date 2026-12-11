@@ -28,7 +28,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler, Subset, WeightedRandomSampler
 
 from ..config import TaskSpec, get_task, output_root
 from ..data.dataset import build_fold_datasets
@@ -53,7 +53,7 @@ class TrainConfig:
     n_folds: int = 5
     device: str = "cuda"
     wandb: bool = True
-    wandb_project: str = "qspikexai"
+    wandb_project: str = "EEG_new"
     max_steps_per_epoch: int = 0       # 0 = full epoch
     smoke: bool = False                # tiny run for CI / CPU tests
 
@@ -104,9 +104,26 @@ class Trainer:
         nw = 0 if self.cfg.smoke else self.cfg.num_workers
         kw = dict(batch_size=self.cfg.batch_size, num_workers=nw, pin_memory=self.device.type == "cuda",
                   persistent_workers=nw > 0)
-        train = DataLoader(ds["train"], shuffle=True, drop_last=len(ds["train"]) > self.cfg.batch_size,
-                           generator=g, **kw)
-        val = DataLoader(ds["val"], shuffle=False, **kw)
+        extra = self.spec.extra
+        n_train = len(ds["train"])
+        per_epoch = extra.get("train_windows_per_epoch", 0) if not self.cfg.smoke else 0
+        if extra.get("balanced_sampling"):
+            # rare-event tasks (seizures): every class drawn equally often
+            counts = np.bincount(ds["train"].labels, minlength=self.spec.n_classes).astype(float)
+            w = 1.0 / np.maximum(counts, 1)[ds["train"].labels]
+            sampler = WeightedRandomSampler(torch.as_tensor(w, dtype=torch.double),
+                                            num_samples=per_epoch or n_train, replacement=True, generator=g)
+        elif per_epoch and n_train > per_epoch:
+            sampler = RandomSampler(ds["train"], replacement=False, num_samples=per_epoch, generator=g)
+        else:
+            sampler = RandomSampler(ds["train"], generator=g)
+        train = DataLoader(ds["train"], sampler=sampler, drop_last=n_train > self.cfg.batch_size, **kw)
+        val_ds = ds["val"]
+        cap = extra.get("val_windows_max", 0)
+        if cap and len(val_ds) > cap:      # fixed random subset for per-epoch model selection
+            idx = np.sort(np.random.default_rng(self.seed + self.fold).choice(len(val_ds), cap, replace=False))
+            val_ds = Subset(val_ds, idx)
+        val = DataLoader(val_ds, shuffle=False, **kw)
         test = DataLoader(ds["test"], shuffle=False, **kw)
         return ds, split, train, val, test
 
@@ -182,6 +199,8 @@ class Trainer:
         if (counts == 0).any():
             print(f"[trainer] WARNING: training fold lacks classes: {counts.tolist()}", flush=True)
         w = counts.sum() / np.maximum(counts, 1) / self.spec.n_classes
+        if self.spec.extra.get("balanced_sampling"):
+            w = np.ones_like(w, dtype=float)     # sampler already balances; avoid double correction
         weights = torch.tensor(w / w.mean(), dtype=torch.float32)
         criterion = nn.CrossEntropyLoss(weight=weights.to(self.device), label_smoothing=self.cfg.label_smoothing)
         eval_crit = nn.CrossEntropyLoss(weight=weights)
