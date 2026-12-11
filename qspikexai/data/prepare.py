@@ -12,7 +12,19 @@ across recordings so there is no leakage):
   4. robust per-channel scaling (median / IQR) and clipping to +-20 so single
      artefacts cannot dominate (the old code zeroed whole channels whenever any
      sample crossed 150 uV, which silently wiped real EEG)
-Signals are stored continuously; windows are cut on the fly by dataset.py.
+Signals are stored continuously (float16); windows are cut on the fly by dataset.py.
+
+Memory / disk fallbacks
+  * filtering + resampling run one channel at a time (peak RAM ~ 3 copies of a
+    single channel instead of the whole multi-channel recording);
+  * the process pool is sized from AVAILABLE RAM (cgroup aware) and the raw file
+    sizes, not just the CPU count;
+  * if a worker dies (Linux OOM killer -> BrokenProcessPool) or raises
+    MemoryError, the unfinished recordings are retried one at a time;
+  * before writing, free disk is checked against the expected cache size;
+  * the manifest is rebuilt from every cached recording, so recordings whose raw
+    files were deleted after preprocessing (streaming mode, data/stream.py) are
+    still used.
 """
 from __future__ import annotations
 
@@ -23,43 +35,63 @@ import sys
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from fractions import Fraction
 
 import numpy as np
 from scipy import signal as sps
 
 from ..config import TASKS, cache_root, data_root
+from ..resources import available_ram_gb, free_disk_gb, workers_for
 from .sources import SOURCES, Recording
 
 MANIFEST = "manifest.json"
 
 
-def preprocess(sig: np.ndarray, fs_in: float, spec) -> tuple[np.ndarray, np.ndarray]:
-    sig = np.asarray(sig, dtype=np.float64)
-    mask = np.isfinite(sig).all(axis=1) & (np.nanstd(sig, axis=1) > 0)
-    sig = np.where(np.isfinite(sig), sig, 0.0)
-    sig[~mask] = 0.0
+def _filter_resample_channel(x: np.ndarray, fs_in: float, spec, sos, notches, frac) -> np.ndarray:
+    x = sps.sosfiltfilt(sos, x)
+    for b, a in notches:
+        x = sps.filtfilt(b, a, x)
+    if frac is not None:
+        x = sps.resample_poly(x, frac.numerator, frac.denominator)
+    return x
 
+
+def preprocess(sig: np.ndarray, fs_in: float, spec) -> tuple[np.ndarray, np.ndarray]:
+    """(C, N) raw -> (C, N') float32 band-passed, resampled, robust-scaled; + channel mask."""
+    C = sig.shape[0]
     nyq = fs_in / 2.0
     hi = min(spec.fmax, 0.95 * nyq)
     sos = sps.butter(4, [spec.fmin / nyq, hi / nyq], btype="band", output="sos")
-    sig = sps.sosfiltfilt(sos, sig, axis=-1)
-    for line in (50.0, 60.0):
-        if line < 0.95 * nyq:
-            b, a = sps.iirnotch(line / nyq, Q=30.0)
-            sig = sps.filtfilt(b, a, sig, axis=-1)
+    notches = [sps.iirnotch(line / nyq, Q=30.0) for line in (50.0, 60.0) if line < 0.95 * nyq]
+    frac = (Fraction(spec.fs / fs_in).limit_denominator(1000) if abs(fs_in - spec.fs) > 1e-6 else None)
+    n_out = int(np.ceil(sig.shape[1] * (frac.numerator / frac.denominator))) if frac else sig.shape[1]
 
-    if abs(fs_in - spec.fs) > 1e-6:
-        frac = Fraction(spec.fs / fs_in).limit_denominator(1000)
-        sig = sps.resample_poly(sig, frac.numerator, frac.denominator, axis=-1)
+    out = np.zeros((C, n_out), dtype=np.float32)
+    mask = np.zeros(C, dtype=np.uint8)
+    for c in range(C):                       # one channel at a time keeps peak RAM low
+        x = np.asarray(sig[c], dtype=np.float64)
+        finite = np.isfinite(x)
+        if finite.mean() < 0.5 or np.nanstd(x) == 0:
+            continue
+        x = np.where(finite, x, 0.0)
+        x = _filter_resample_channel(x, fs_in, spec, sos, notches, frac)[:n_out]
+        med = np.median(x)
+        q75, q25 = np.percentile(x, [75, 25])
+        scale = (q75 - q25) / 1.349
+        if scale < 1e-12:
+            continue
+        out[c, :len(x)] = np.clip((x - med) / scale, -20.0, 20.0)
+        mask[c] = 1
+        del x
+    return out, mask
 
-    med = np.median(sig, axis=1, keepdims=True)
-    q75, q25 = np.percentile(sig, [75, 25], axis=1, keepdims=True)
-    scale = (q75 - q25) / 1.349
-    scale[scale < 1e-12] = 1.0
-    sig = np.clip((sig - med) / scale, -20.0, 20.0)
-    sig[~mask] = 0.0
-    return sig.astype(np.float32), mask.astype(np.uint8)
+
+def _raw_size_gb(rec: Recording) -> float:
+    paths = [rec.path] + [rec.path + ext for ext in (".mat", ".dat", ".fdt")]
+    fdt = os.path.splitext(rec.path)[0] + ".fdt"
+    paths.append(fdt)
+    return sum(os.path.getsize(p) for p in set(paths) if os.path.isfile(p)) / 1e9
 
 
 def _process(task: str, rec: Recording, out_dir: str) -> dict:
@@ -73,9 +105,15 @@ def _process(task: str, rec: Recording, out_dir: str) -> dict:
     _, load = SOURCES[task]
     raw, fs_in, sec_labels = load(rec, spec.channels)
     sig, mask = preprocess(raw, fs_in, spec)
+    del raw
     if mask.sum() == 0:
         raise RuntimeError("no usable channel")
-    np.save(sig_path, sig.astype(np.float16))      # values are clipped to +-20: fp16 is exact enough
+    need_gb = sig.size * 2 / 1e9 + 0.5
+    if free_disk_gb(out_dir) < need_gb + 2.0:
+        raise OSError(f"not enough disk for cache ({need_gb:.1f} GB needed in {out_dir})")
+    tmp = sig_path[:-4] + ".tmp.npy"
+    np.save(tmp, sig.astype(np.float16))      # values are clipped to +-20: fp16 is exact enough
+    os.replace(tmp, sig_path)
     entry = {
         "rec_id": rec.rec_id, "subject": rec.subject, "label": int(rec.label),
         "strat": int(rec.strat), "n_samples": int(sig.shape[1]),
@@ -88,9 +126,24 @@ def _process(task: str, rec: Recording, out_dir: str) -> dict:
         entry["labels_file"] = os.path.basename(lab_path)
         entry["n_scored_sec"] = int((sec_labels >= 0).sum())
         entry["event_fraction"] = float((sec_labels == 1).sum() / max(1, (sec_labels >= 0).sum()))
-    with open(meta_path, "w") as f:
+    with open(meta_path + ".tmp", "w") as f:
         json.dump(entry, f)
+    os.replace(meta_path + ".tmp", meta_path)     # json written last = recording complete
     return entry
+
+
+def _cached_entries(out_dir: str) -> dict:
+    """All fully written recordings in the cache (json written last)."""
+    out = {}
+    for f in os.listdir(out_dir):
+        if f.endswith(".json") and f != MANIFEST and not f.endswith(".tmp"):
+            try:
+                e = json.load(open(os.path.join(out_dir, f)))
+                if os.path.exists(os.path.join(out_dir, e["file"])):
+                    out[e["rec_id"]] = e
+            except Exception:  # noqa: BLE001
+                continue
+    return out
 
 
 def prepare_task(task: str, workers: int = 8) -> dict:
@@ -100,26 +153,59 @@ def prepare_task(task: str, workers: int = 8) -> dict:
     out_dir = os.path.join(cache_root(), task)
     os.makedirs(out_dir, exist_ok=True)
     recs = discover(root) if os.path.isdir(root) else []
-    print(f"[prepare] {task}: {len(recs)} recordings found in {root}", flush=True)
-    entries, failed = [], []
-    with ProcessPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = {ex.submit(_process, task, r, out_dir): r for r in recs}
-        for fut in as_completed(futs):
-            r = futs[fut]
+    done = _cached_entries(out_dir)
+    todo = [r for r in recs if r.rec_id not in done]
+    print(f"[prepare] {task}: {len(recs)} recordings on disk, {len(done)} already cached, "
+          f"{len(todo)} to process", flush=True)
+
+    failed = {}
+    if todo:
+        # raw int16/24 -> float64 (x4) for the loaded file + the picked channels (x4) + temps
+        per = max(0.5, 8.0 * max(_raw_size_gb(r) for r in todo[:50]) + 0.3)
+        n = workers_for(per, max_workers=workers)
+        print(f"[prepare] {task}: {n} workers (~{per:.1f} GB each, {available_ram_gb():.0f} GB RAM free)",
+              flush=True)
+        remaining = list(todo)
+        if n > 1:
+            remaining = []
             try:
-                entries.append(fut.result())
+                with ProcessPoolExecutor(max_workers=n) as ex:
+                    futs = {ex.submit(_process, task, r, out_dir): r for r in todo}
+                    for fut in as_completed(futs):
+                        r = futs[fut]
+                        try:
+                            fut.result()
+                        except (MemoryError, BrokenProcessPool):
+                            remaining.append(r)
+                        except Exception as e:  # noqa: BLE001
+                            failed[r.rec_id] = str(e)[:300]
+                            print(f"[prepare] {task}/{r.rec_id} FAILED: {e}", flush=True)
+            except BrokenProcessPool:
+                pass
+            cached = _cached_entries(out_dir)
+            remaining = [r for r in todo if r.rec_id not in cached and r.rec_id not in failed]
+            if remaining:
+                print(f"[prepare] {task}: worker pool ran out of memory - retrying "
+                      f"{len(remaining)} recordings one at a time", flush=True)
+        for r in remaining:                       # sequential fallback (lowest memory)
+            try:
+                _process(task, r, out_dir)
             except Exception as e:  # noqa: BLE001
-                failed.append({"rec_id": r.rec_id, "error": str(e)[:300]})
+                failed[r.rec_id] = str(e)[:300]
                 print(f"[prepare] {task}/{r.rec_id} FAILED: {e}", flush=True)
                 traceback.print_exc()
-    entries.sort(key=lambda e: e["rec_id"])
+
+    entries = sorted(_cached_entries(out_dir).values(), key=lambda e: e["rec_id"])
     manifest = {
         "task": task, "fs": spec.fs, "channels": list(spec.channels),
-        "created": time.strftime("%F %T"), "recordings": entries, "failed": failed,
+        "created": time.strftime("%F %T"), "recordings": entries,
+        "failed": [{"rec_id": k, "error": v} for k, v in failed.items()],
         "n_subjects": len({e["subject"] for e in entries}),
     }
-    with open(os.path.join(out_dir, MANIFEST), "w") as f:
+    tmp = os.path.join(out_dir, MANIFEST + ".tmp")
+    with open(tmp, "w") as f:
         json.dump(manifest, f, indent=1)
+    os.replace(tmp, os.path.join(out_dir, MANIFEST))
     print(f"[prepare] {task}: {len(entries)} ok, {len(failed)} failed, "
           f"{manifest['n_subjects']} subjects", flush=True)
     return manifest

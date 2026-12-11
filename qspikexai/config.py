@@ -187,7 +187,7 @@ TASKS: dict[str, TaskSpec] = {
         min_overlap_sec=10.0,
         notes="Obstructive/central/mixed apneas + hypopneas; airflow, effort and SaO2 excluded.",
         extra={"train_windows_per_epoch": 150_000, "val_windows_max": 40_000,
-               "min_free_gb": 250, "big": True},
+               "raw_gb": 130, "cache_gb": 50, "big": True},
     ),
     # ---------------------------------------------------------------- epilepsy
     "epilepsy": TaskSpec(
@@ -206,7 +206,7 @@ TASKS: dict[str, TaskSpec] = {
         min_overlap_sec=5.0,
         notes="Bipolar double-banana montage. chb21 is the same patient as chb01 (grouped).",
         extra={"train_windows_per_epoch": 100_000, "val_windows_max": 60_000,
-               "balanced_sampling": True, "min_free_gb": 80, "big": True},
+               "balanced_sampling": True, "raw_gb": 43, "cache_gb": 17, "big": True},
     ),
 }
 

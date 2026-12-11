@@ -27,7 +27,7 @@ from .data.dataset import build_fold_datasets
 from .data.prepare import task_ready
 from .models.registry import build_model
 from .models.spectral import log_frequencies
-from .training.trainer import run_dir
+from .training.trainer import free_cuda, is_oom, run_dir
 from .xai.quantum_xai import per_class_quantum_profile, qubit_knockout
 from .xai.signal_xai import channel_band_summary, channel_importance, integrated_gradients, scalogram_attribution
 
@@ -86,7 +86,7 @@ def task_report(task: str, seed: int, folds: int, max_samples: int, device) -> d
         rng = np.random.default_rng(0)
         idx = rng.choice(len(test), size=min(max_samples, len(test)), replace=False)
         dl = DataLoader(Subset(test, idx), batch_size=32, shuffle=False)
-        for x, y, _ in dl:
+        def explain(x, y):
             x = x.to(device)
             ig = integrated_gradients(model, x, steps=16)
             acc["ig"].append(np.abs(ig).sum(-1).sum(0))
@@ -97,7 +97,24 @@ def task_report(task: str, seed: int, folds: int, max_samples: int, device) -> d
                 g = model.forward_train(x)["gate"][:, 0].float().cpu().numpy()
             for c in np.unique(y.numpy()):
                 acc["gates"].setdefault(int(c), []).extend(g[y.numpy() == c].tolist())
-        acc["prof"].append(per_class_quantum_profile(model, dl, device, spec.n_classes, max_samples))
+
+        for x, y, _ in dl:
+            try:
+                explain(x, y)
+            except Exception as e:  # noqa: BLE001
+                if not is_oom(e):
+                    raise
+                free_cuda()                         # GPU memory fallback: one window at a time
+                for i in range(len(y)):
+                    explain(x[i:i + 1], y[i:i + 1])
+        try:
+            acc["prof"].append(per_class_quantum_profile(model, dl, device, spec.n_classes, max_samples))
+        except Exception as e:  # noqa: BLE001
+            if not is_oom(e):
+                raise
+            free_cuda()
+            small = DataLoader(Subset(test, idx), batch_size=4, shuffle=False)
+            acc["prof"].append(per_class_quantum_profile(model, small, device, spec.n_classes, max_samples))
         print(f"[xai] {task} fold {fold} done", flush=True)
     if not acc["ig"]:
         return None

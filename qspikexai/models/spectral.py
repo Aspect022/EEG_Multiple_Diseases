@@ -15,11 +15,13 @@ from the classifier back to the raw signal (needed for the XAI module).
 from __future__ import annotations
 
 import math
+import os
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 
 def log_frequencies(fmin: float, fmax: float, n: int) -> np.ndarray:
@@ -48,18 +50,39 @@ class MorletCWT(nn.Module):
             self._cache[key] = h.to(torch.complex64)                             # (F,nfft)
         return self._cache[key]
 
+    def _band(self, X: torch.Tensor, H: torch.Tensor, T: int) -> torch.Tensor:
+        B, C, _ = X.shape
+        W = torch.fft.ifft(X[:, :, None, :] * H[None, None], dim=-1)[..., :T]
+        p = torch.log1p(W.real ** 2 + W.imag ** 2)                          # (B,C,f,T)
+        p = F.adaptive_avg_pool1d(p.reshape(B * C * H.shape[0], 1, T), self.time_bins)
+        return p.reshape(B, C, H.shape[0], self.time_bins)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """x: (B, C, T) -> (B, C, F, time_bins) standardised log-power."""
+        """x: (B, C, T) -> (B, C, F, time_bins) standardised log-power.
+
+        Frequencies are processed in chunks so the complex (B, C, f, nfft)
+        intermediate stays under QSX_CWT_BUDGET_GB (default 1 GB) - long ECG
+        windows (18k samples, nfft 65536) would otherwise need several GB.  When
+        gradients w.r.t. the input are needed (XAI), each chunk is recomputed in
+        backward instead of stored.
+        """
         with torch.autocast(device_type=x.device.type, enabled=False):
             x = x.float()
             B, C, T = x.shape
             nfft = 1 << math.ceil(math.log2(2 * T))
             X = torch.fft.fft(x, n=nfft, dim=-1)                                # (B,C,nfft)
             H = self._filters(nfft, x.device)
-            W = torch.fft.ifft(X[:, :, None, :] * H[None, None], dim=-1)[..., :T]
-            p = torch.log1p(W.real ** 2 + W.imag ** 2)                          # (B,C,F,T)
-            p = F.adaptive_avg_pool1d(p.reshape(B * C, -1, T), self.time_bins)
-            p = p.reshape(B, C, -1, self.time_bins)
+            budget = float(os.environ.get("QSX_CWT_BUDGET_GB", "1.0")) * 1e9
+            per_freq = B * C * nfft * 8 * 3                                      # complex64 + temps
+            chunk = int(max(1, min(H.shape[0], budget // max(per_freq, 1))))
+            parts = []
+            for i in range(0, H.shape[0], chunk):
+                Hc = H[i:i + chunk]
+                if X.requires_grad:
+                    parts.append(checkpoint(self._band, X, Hc, T, use_reentrant=False))
+                else:
+                    parts.append(self._band(X, Hc, T))
+            p = torch.cat(parts, dim=2)
             mu = p.mean(dim=(-1, -2), keepdim=True)
             sd = p.std(dim=(-1, -2), keepdim=True) + 1e-5
             return (p - mu) / sd

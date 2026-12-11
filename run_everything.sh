@@ -155,8 +155,9 @@ fi
 
 # ---------------------------------------------------------------- 3. data
 # Small datasets are fetched first so training starts within the hour; the two
-# large ones (CinC 2018 ~135 GB, CHB-MIT ~42 GB) download + preprocess in the
-# background while the GPUs work, and their runs are scheduled afterwards.
+# large ones (CinC 2018 ~130 GB raw, CHB-MIT ~43 GB raw) are streamed in the
+# background (qspikexai/data/stream.py picks keep / stream / partial mode from
+# free disk), and their runs are scheduled once they are ready.
 SPLIT=$(python - "$TASKS" "$QUICK" <<'EOF'
 import sys
 from qspikexai.config import TASKS
@@ -177,8 +178,8 @@ WORKERS=$(( $(nproc) > 32 ? 32 : $(nproc) ))
 
 BIG_PID=""
 if [[ -n "$BIG_TASKS" ]]; then
-    ( python -m qspikexai.data.download --tasks "$BIG_TASKS"
-      python -m qspikexai.data.prepare --tasks "$BIG_TASKS" --workers "$WORKERS" ) \
+    # disk-aware: keeps raw files if they fit, otherwise download -> preprocess -> delete in batches
+    python -m qspikexai.data.stream --tasks "$BIG_TASKS" --workers "$WORKERS" \
         > logs/large_datasets.log 2>&1 &
     BIG_PID=$!
     echo "large-dataset download running (PID $BIG_PID) -> logs/large_datasets.log"

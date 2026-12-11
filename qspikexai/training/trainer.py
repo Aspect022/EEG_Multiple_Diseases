@@ -78,6 +78,17 @@ def augment(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def is_oom(e: BaseException) -> bool:
+    return isinstance(e, (torch.cuda.OutOfMemoryError, MemoryError)) or "out of memory" in str(e).lower()
+
+
+def free_cuda():
+    import gc
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def run_dir(task: str, model: str, seed: int, fold: int) -> str:
     return os.path.join(output_root(), "runs", task, model, f"seed{seed}", f"fold{fold}")
 
@@ -95,6 +106,8 @@ class Trainer:
         self.amp_dtype = (torch.bfloat16 if use_cuda and torch.cuda.is_bf16_supported() else torch.float16)
         self.use_amp = cfg.amp and use_cuda
         self.wandb_run = None
+        self.micro = None        # micro-batch size after an OOM (None = whole batch)
+        self.eval_micro = None
 
     # ---------------------------------------------------------------- data
     def _loaders(self):
@@ -158,11 +171,10 @@ class Trainer:
         logits, ys, subs, gates = [], [], [], []
         for x, y, s in loader:
             x = x.to(self.device, non_blocking=True)
-            with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
-                out = model.forward_train(x) if hasattr(model, "forward_train") else {"logits": model(x)}
-            logits.append(out["logits"].float().cpu())
+            out = self._infer(model, x)
+            logits.append(out["logits"])
             if out.get("gate") is not None:
-                gates.append(out["gate"].float().cpu())
+                gates.append(out["gate"])
             ys.append(y)
             subs.append(s)
         logits = torch.cat(logits).numpy() if logits else np.zeros((0, self.spec.n_classes))
@@ -170,6 +182,63 @@ class Trainer:
         if gates:
             res["gate"] = torch.cat(gates).numpy()
         return res
+
+    def _infer(self, model, x) -> dict:
+        """Forward in chunks; on CUDA OOM the chunk size is halved and remembered."""
+        while True:
+            m = self.eval_micro or len(x)
+            try:
+                lg, gt = [], []
+                for i in range(0, len(x), m):
+                    with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
+                        xs = x[i:i + m]
+                        out = model.forward_train(xs) if hasattr(model, "forward_train") else {"logits": model(xs)}
+                    lg.append(out["logits"].float().cpu())
+                    if out.get("gate") is not None:
+                        gt.append(out["gate"].float().cpu())
+                return {"logits": torch.cat(lg), "gate": torch.cat(gt) if gt else None}
+            except Exception as e:  # noqa: BLE001
+                if not is_oom(e) or m <= 1:
+                    raise
+                free_cuda()
+                self.eval_micro = max(1, m // 2)
+                print(f"[trainer] OOM in evaluation -> chunks of {self.eval_micro}", flush=True)
+
+    def _train_step(self, model, x, y, criterion, opt, scaler) -> float | None:
+        """Forward/backward with OOM fallback.
+
+        On CUDA OOM the batch is split into micro-batches with gradient
+        accumulation (same effective batch size and loss scale); the reduced
+        micro-batch size is kept for the rest of the run.
+        """
+        n = len(y)
+        while True:
+            m = self.micro or n
+            opt.zero_grad(set_to_none=True)
+            try:
+                total = 0.0
+                for i in range(0, n, m):
+                    xs, ys = x[i:i + m], y[i:i + m]
+                    with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
+                        if hasattr(model, "forward_train"):
+                            out = model.forward_train(xs)
+                            loss = criterion(out["logits"].float(), ys) + model.extra_loss(out, ys, criterion)
+                        else:
+                            loss = criterion(model(xs).float(), ys)
+                    if not torch.isfinite(loss):
+                        opt.zero_grad(set_to_none=True)
+                        return None
+                    scaler.scale(loss * (len(ys) / n)).backward()
+                    total += loss.detach().item() * len(ys)
+                return total / n
+            except Exception as e:  # noqa: BLE001
+                if not is_oom(e) or m <= 2:
+                    raise
+                opt.zero_grad(set_to_none=True)
+                free_cuda()
+                self.micro = max(2, m // 2)
+                print(f"[trainer] CUDA OOM at batch {n} -> gradient accumulation with micro-batch "
+                      f"{self.micro}", flush=True)
 
     def evaluate(self, pred: dict, criterion=None) -> dict:
         probs = softmax(pred["logits"])
@@ -253,24 +322,16 @@ class Trainer:
                 x, y = x.to(self.device, non_blocking=True), y.to(self.device, non_blocking=True)
                 if self.cfg.augment:
                     x = augment(x)
-                with torch.autocast(self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
-                    if hasattr(model, "forward_train"):
-                        out = model.forward_train(x)
-                        loss = criterion(out["logits"].float(), y) + model.extra_loss(out, y, criterion)
-                    else:
-                        loss = criterion(model(x).float(), y)
-                if not torch.isfinite(loss):
+                loss_val = self._train_step(model, x, y, criterion, opt, scaler)
+                if loss_val is None:
                     print(f"[trainer] non-finite loss at epoch {epoch} step {step}; skipping batch", flush=True)
-                    opt.zero_grad(set_to_none=True)
                     continue
-                opt.zero_grad(set_to_none=True)
-                scaler.scale(loss).backward()
                 scaler.unscale_(opt)
                 nn.utils.clip_grad_norm_(model.parameters(), self.cfg.grad_clip)
                 scaler.step(opt)
                 scaler.update()
                 sched.step()
-                tot += loss.detach().item() * len(y)
+                tot += loss_val * len(y)
                 n_seen += len(y)
 
             val = self.evaluate(self.predict(model, val_dl), eval_crit)

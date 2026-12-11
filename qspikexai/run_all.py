@@ -31,16 +31,20 @@ from .training.trainer import run_dir
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def detect_gpus() -> list[str]:
-    env = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if env:
-        return [g for g in env.split(",") if g.strip() != ""]
+def detect_gpus() -> list[tuple[str, float]]:
+    """[(gpu_id, total_memory_GB)] honouring CUDA_VISIBLE_DEVICES."""
     try:
-        out = subprocess.check_output(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                                      text=True, timeout=30)
-        return [l.strip() for l in out.splitlines() if l.strip()]
+        out = subprocess.check_output(["nvidia-smi", "--query-gpu=index,memory.total",
+                                       "--format=csv,noheader,nounits"], text=True, timeout=30)
+        gpus = [(a.strip(), float(b) / 1024) for a, b in (l.split(",") for l in out.splitlines() if l.strip())]
     except Exception:  # noqa: BLE001
-        return []
+        gpus = []
+    env = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if env is not None:
+        keep = [g.strip() for g in env.split(",") if g.strip()]
+        mem = dict(gpus)
+        gpus = [(g, mem.get(g, 24.0)) for g in keep]
+    return gpus
 
 
 class Status:
@@ -60,13 +64,13 @@ class Status:
 def run_job(job, gpu, args, status: Status, log_dir):
     task, model, seed, fold = job
     key = f"{task}/{model}/s{seed}/f{fold}"
-    bs = args.batch_size
-    for attempt in range(3):
+    bs, nw = args.batch_size, args.num_workers
+    for attempt in range(4):
         log = os.path.join(log_dir, f"{task}__{model}__s{seed}__f{fold}.log")
         cmd = [sys.executable, "-m", "qspikexai.train", "--task", task, "--model", model,
                "--seed", str(seed), "--fold", str(fold), "--folds", str(args.folds),
                "--epochs", str(args.epochs), "--batch-size", str(bs),
-               "--patience", str(args.patience), "--num-workers", str(args.num_workers)]
+               "--patience", str(args.patience), "--num-workers", str(nw)]
         if args.no_wandb:
             cmd.append("--no-wandb")
         if args.max_steps_per_epoch:
@@ -86,9 +90,15 @@ def run_job(job, gpu, args, status: Status, log_dir):
             print(f"[run_all] DONE   {key} on gpu {gpu} in {mins:.1f} min", flush=True)
             return
         tail = open(log, errors="ignore").read()[-4000:]
-        oom = "out of memory" in tail.lower()
-        print(f"[run_all] FAILED {key} (rc={rc}{', OOM' if oom else ''}) attempt {attempt}", flush=True)
-        if oom:
+        low = tail.lower()
+        oom = "out of memory" in low
+        loader_killed = "dataloader worker" in low or "killed by signal" in low or rc in (-9, 137)
+        print(f"[run_all] FAILED {key} (rc={rc}{', OOM' if oom else ''}"
+              f"{', host RAM' if loader_killed else ''}) attempt {attempt}", flush=True)
+        if loader_killed:                 # host RAM exhausted: fewer loader processes, smaller batch
+            nw = nw // 2
+            bs = max(8, bs // 2) if nw == 0 else bs
+        elif oom:                         # in-process micro-batching already failed: halve batch
             bs = max(8, bs // 2)
         elif attempt >= 1:
             break
@@ -104,8 +114,8 @@ def main(argv=None) -> int:
     ap.add_argument("--epochs", type=int, default=100)
     ap.add_argument("--patience", type=int, default=20)
     ap.add_argument("--batch-size", type=int, default=128)
-    ap.add_argument("--jobs-per-gpu", type=int, default=2)
-    ap.add_argument("--num-workers", type=int, default=6)
+    ap.add_argument("--jobs-per-gpu", type=int, default=0, help="0 = auto from GPU memory")
+    ap.add_argument("--num-workers", type=int, default=-1, help="-1 = auto from CPUs / concurrent jobs")
     ap.add_argument("--max-steps-per-epoch", type=int, default=0)
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--skip-summary", action="store_true")
@@ -120,13 +130,21 @@ def main(argv=None) -> int:
     jobs = [(t, m, s, f) for s in range(a.seeds) for m in models for t in ready for f in range(a.folds)
             if not os.path.exists(os.path.join(run_dir(t, m, s, f), "result.json"))]
     gpus = detect_gpus()
-    slots = [g for g in gpus for _ in range(a.jobs_per_gpu)] or [None]
+    # concurrent jobs per GPU: explicit, else ~1 per 20 GB of GPU memory (1..4)
+    slots = [g for g, mem in gpus
+             for _ in range(a.jobs_per_gpu or max(1, min(4, int(mem // 20))))] or [None]
+    if a.num_workers < 0:
+        from .resources import available_ram_gb, cpu_count
+        by_cpu = max(0, cpu_count() // len(slots) - 1)
+        by_ram = int(available_ram_gb() // (len(slots) * 1.5))      # ~1.5 GB per loader process
+        a.num_workers = max(0, min(8, by_cpu, by_ram))
+    gpus = [g for g, _ in gpus]
     os.makedirs(output_root(), exist_ok=True)
     log_dir = os.path.join(output_root(), "logs")
     os.makedirs(log_dir, exist_ok=True)
     status = Status(os.path.join(output_root(), "status.json"))
     print(f"[run_all] {len(jobs)} jobs pending | tasks={ready} | models={models} | "
-          f"gpus={gpus or 'CPU'} | slots={len(slots)}", flush=True)
+          f"gpus={gpus or 'CPU'} | slots={len(slots)} | loader workers/job={a.num_workers}", flush=True)
 
     q: queue.Queue = queue.Queue()
     for j in jobs:

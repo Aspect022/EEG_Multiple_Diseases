@@ -371,9 +371,11 @@ def main(argv=None) -> int:
     for t in tasks:
         spec = TASKS[t]
         dest = os.path.join(data_root(), spec.data_subdir)
-        need = spec.extra.get("min_free_gb", 0)
+        # plain (non-streaming) download keeps raw + cache; see data/stream.py for low-disk mode
+        need = spec.extra.get("raw_gb", 0) + spec.extra.get("cache_gb", 0)
         if need and not os.path.isdir(dest) and _free_gb(data_root()) < need:
-            msg = f"needs ~{need} GB free disk, only {_free_gb(data_root()):.0f} GB available - skipped"
+            msg = (f"needs ~{need} GB free disk, only {_free_gb(data_root()):.0f} GB available - skipped "
+                   f"(use `python -m qspikexai.data.stream --tasks {t}` for low-disk batched mode)")
             _log(f"=== {t}: {msg}")
             status[t] = {"ok": False, "errors": [msg], "time": time.strftime("%F %T")}
             disk = json.load(open(status_path)) if os.path.exists(status_path) else {}

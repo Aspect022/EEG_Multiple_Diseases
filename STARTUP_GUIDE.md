@@ -98,3 +98,14 @@ qspikexai/summarize.py         tables + statistics
 qspikexai/xai_report.py        explainability report
 tests/test_qspikexai.py        CPU test-suite (run automatically before training)
 ```
+
+## Resource fallbacks (automatic)
+| Limit hit | What happens |
+|---|---|
+| Little free disk for CinC 2018 / CHB-MIT | `qspikexai/data/stream.py` checks free space before every batch. If raw + cache fits, raw files are kept. If only the cache fits, it downloads a batch, preprocesses it, then deletes the batch's raw files. If even that doesn't fit, it processes what fits and stops cleanly; training uses what is cached. |
+| Low host RAM during preprocessing | Channels are filtered one at a time. The worker pool is sized from available RAM (cgroup-aware). If a worker is OOM-killed, the remaining recordings are retried one by one. |
+| GPU out of memory in training | The batch is split into micro-batches with gradient accumulation, so the effective batch is unchanged. The smaller micro-batch is kept for the rest of the run. |
+| GPU out of memory in evaluation / XAI | Inference is chunked and the chunk size halves until it fits. XAI falls back to one window at a time. |
+| Long windows (3-min ECG) | The wavelet transform runs in frequency chunks under `QSX_CWT_BUDGET_GB` (default 1). |
+| DataLoader worker killed (host RAM) | The scheduler retries the job with half the loader workers, and halves the batch once workers reach 0. |
+| Job concurrency | Jobs per GPU are set from GPU memory (~1 per 20 GB, at most 4). Loader workers per job are set from CPUs and RAM. Override with `--jobs-per-gpu` / `--num-workers`. |

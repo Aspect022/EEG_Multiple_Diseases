@@ -281,3 +281,92 @@ def test_bipolar_channel_picking():
     data = np.arange(4)[:, None] * np.ones((4, 5))
     out = pick_bipolar(data, ["FP1-F7", "T8-P8-0", "T8-P8-1", "CZ-PZ"], ("CZ-PZ", "T8-P8", "FZ-CZ"))
     assert out[0, 0] == 3 and out[1, 0] == 1 and np.isnan(out[2]).all()
+
+
+# ------------------------------------------------- memory / disk fallbacks
+def test_cwt_chunked_equals_full(monkeypatch):
+    x = torch.randn(3, 2, 2000)
+    cwt = MorletCWT(128.0)
+    full = cwt(x)
+    monkeypatch.setenv("QSX_CWT_BUDGET_GB", "0.0000001")    # forces 1 frequency per chunk
+    torch.testing.assert_close(cwt(x), full, atol=1e-5, rtol=1e-5)
+    xg = x.clone().requires_grad_(True)
+    cwt(xg).sum().backward()                                  # checkpointed path
+    assert torch.isfinite(xg.grad).all()
+
+
+def test_trainer_recovers_from_cuda_oom(synthetic_task, monkeypatch):
+    """A model that 'runs out of memory' above 4 windows must still train (micro-batching)."""
+    from qspikexai.training import trainer as T
+    from qspikexai.models import registry
+
+    real = registry.MODEL_FACTORIES["eegnet"]
+
+    class Picky(torch.nn.Module):
+        def __init__(self, spec):
+            super().__init__()
+            self.m = real(spec)
+
+        def forward(self, x):
+            if x.shape[0] > 4:
+                raise torch.cuda.OutOfMemoryError("CUDA out of memory (simulated)")
+            return self.m(x)
+
+    monkeypatch.setitem(registry.MODEL_FACTORIES, "picky", Picky)
+    cfg = T.TrainConfig(epochs=1, batch_size=16, device="cpu", wandb=False, num_workers=0, n_folds=3,
+                        min_epochs=1, warmup_epochs=1, smoke=True, max_steps_per_epoch=2)
+    tr = T.Trainer(synthetic_task.name, "picky", 0, 0, cfg)
+    res = tr.fit()
+    assert tr.micro is not None and tr.micro <= 4
+    assert tr.eval_micro is not None and tr.eval_micro <= 4
+    assert 0 <= res["test"]["window"]["macro_f1"] <= 1
+
+
+def test_manifest_keeps_recordings_whose_raw_was_deleted(tmp_path, monkeypatch):
+    """Streaming mode deletes raw files after caching; the manifest must still list them."""
+    from qspikexai.data import prepare
+    monkeypatch.setenv("QSX_CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setenv("QSX_DATA_ROOT", str(tmp_path / "data"))
+    d = tmp_path / "cache" / "epilepsy"
+    d.mkdir(parents=True)
+    for i in range(3):
+        np.save(d / f"chb01_0{i}.npy", np.zeros((18, 1280), np.float16))
+        json.dump({"rec_id": f"chb01_0{i}", "subject": "chb01", "label": -1, "strat": 0, "n_samples": 1280,
+                   "file": f"chb01_0{i}.npy", "labels_file": None, "channel_mask": [1] * 18},
+                  open(d / f"chb01_0{i}.json", "w"))
+    (d / "half_written.json.tmp").write_text("{")
+    m = prepare.prepare_task("epilepsy", workers=2)        # no raw data on disk at all
+    assert [e["rec_id"] for e in m["recordings"]] == ["chb01_00", "chb01_01", "chb01_02"]
+
+
+def test_prepare_falls_back_to_sequential_when_pool_dies(tmp_path, monkeypatch):
+    from concurrent.futures.process import BrokenProcessPool
+    from qspikexai.data import prepare
+    from qspikexai.data.sources import Recording
+    monkeypatch.setenv("QSX_CACHE_ROOT", str(tmp_path / "cache"))
+    monkeypatch.setenv("QSX_DATA_ROOT", str(tmp_path))
+    (tmp_path / "eeg-schizophrenia").mkdir()
+    recs = [Recording(f"h0{i}", f"h0{i}", 0, 0, "x") for i in range(3)]
+    monkeypatch.setitem(prepare.SOURCES, "schizophrenia",
+                        (lambda root: recs, lambda r, ch: (np.random.randn(19, 128 * 30), 128.0, None)))
+
+    class DeadPool:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            raise BrokenProcessPool("worker killed by OOM killer (simulated)")
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(prepare, "ProcessPoolExecutor", DeadPool)
+    monkeypatch.setattr(prepare, "workers_for", lambda *a, **k: 4)
+    m = prepare.prepare_task("schizophrenia", workers=4)
+    assert len(m["recordings"]) == 3 and not m["failed"]
+
+
+def test_resource_probes_are_sane():
+    from qspikexai.resources import available_ram_gb, cpu_count, free_disk_gb, workers_for
+    assert cpu_count() >= 1 and available_ram_gb() > 0 and free_disk_gb(".") > 0
+    assert workers_for(1e9) == 1                      # absurd per-worker need -> sequential
